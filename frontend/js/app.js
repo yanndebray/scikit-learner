@@ -614,6 +614,8 @@ function showDataPlots() {
     Plotly.react('residualsPlot', [], emptyLayout, { responsive: true });
     Plotly.react('confusionPlot', [], emptyLayout, { responsive: true });
     Plotly.react('rocPlot', [], emptyLayout, { responsive: true });
+    Plotly.react('importancePlot', [], emptyLayout, { responsive: true });
+    setFeatureImportanceTabVisible(false);
 }
 
 // Populate axis selectors
@@ -904,6 +906,9 @@ async function fetchPredictionsAndUpdatePlots(modelKey) {
         if (data.confusion_matrix) state.trainedModels[modelKey].confusion_matrix = data.confusion_matrix;
         if (data.roc_curve) state.trainedModels[modelKey].roc_curve = data.roc_curve;
         if (data.class_labels) state.trainedModels[modelKey].class_labels = data.class_labels;
+        if (data.feature_importances) {
+            state.trainedModels[modelKey].feature_importances = data.feature_importances;
+        }
 
         updatePlots();
     } catch (error) {
@@ -926,12 +931,29 @@ function initializePlots() {
     Plotly.newPlot('comparisonPlot', [], emptyLayout, { responsive: true });
     Plotly.newPlot('confusionPlot', [], emptyLayout, { responsive: true });
     Plotly.newPlot('rocPlot', [], emptyLayout, { responsive: true });
+    Plotly.newPlot('importancePlot', [], emptyLayout, { responsive: true });
+}
+
+function setFeatureImportanceTabVisible(visible) {
+    document.querySelectorAll('.feature-importance-tab').forEach(tab => {
+        tab.style.display = visible ? '' : 'none';
+    });
+    if (!visible) {
+        const importanceTabBtn = document.getElementById('importance-tab');
+        if (importanceTabBtn && importanceTabBtn.classList.contains('active')) {
+            const scatterTabBtn = document.getElementById('scatter-tab');
+            if (scatterTabBtn) {
+                bootstrap.Tab.getOrCreateInstance(scatterTabBtn).show();
+            }
+        }
+    }
 }
 
 // Update all plots
 function updatePlots() {
     // If no model selected, show data preview plots
     if (!state.selectedModelId || !state.trainedModels[state.selectedModelId]) {
+        setFeatureImportanceTabVisible(false);
         if (state.dataPreview) {
             showDataPlots();
         }
@@ -943,6 +965,7 @@ function updatePlots() {
 
     updateScatterPlot(model);
     updateComparisonPlot();
+    updateFeatureImportancePlot(model);
 
     if (state.taskType === 'classification') {
         updateConfusionMatrixPlot(model);
@@ -1127,6 +1150,49 @@ function updateComparisonPlot() {
     };
 
     Plotly.react('comparisonPlot', [trace], layout, { responsive: true });
+}
+
+// Update feature importance horizontal bar chart (tree-based models only)
+function updateFeatureImportancePlot(model) {
+    const items = Array.isArray(model.feature_importances) ? model.feature_importances : [];
+    if (items.length === 0) {
+        setFeatureImportanceTabVisible(false);
+        return;
+    }
+
+    setFeatureImportanceTabVisible(true);
+
+    const sorted = [...items].sort((a, b) => b.importance - a.importance);
+    const features = sorted.map(item => item.feature);
+    const values = sorted.map(item => item.importance * 100);
+    const maxVal = Math.max(...values, 0);
+
+    const trace = {
+        x: values,
+        y: features,
+        type: 'bar',
+        orientation: 'h',
+        marker: { color: '#0d6efd' },
+        text: values.map(v => v.toFixed(1) + '%'),
+        textposition: 'outside',
+        hovertemplate: '%{y}: %{x:.2f}%<extra></extra>'
+    };
+
+    const layout = {
+        title: `${model.model_name} - Feature Importance`,
+        xaxis: {
+            title: 'Importance (%)',
+            range: [0, Math.min(115, Math.max(10, maxVal * 1.18))]
+        },
+        yaxis: {
+            automargin: true,
+            autorange: 'reversed'
+        },
+        margin: { t: 50, r: 70, b: 50, l: 150 },
+        showlegend: false
+    };
+
+    Plotly.react('importancePlot', [trace], layout, { responsive: true });
 }
 
 // Classification-specific plots
