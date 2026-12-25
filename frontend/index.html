@@ -177,6 +177,11 @@
                         <i class="bi bi-bezier2"></i> ROC Curve
                     </button>
                 </li>
+                <li class="nav-item feature-importance-tab" role="presentation" style="display: none;">
+                    <button class="nav-link" id="importance-tab" data-bs-toggle="tab" data-bs-target="#importance" type="button">
+                        <i class="bi bi-list-stars"></i> Feature Importance
+                    </button>
+                </li>
                 <li class="nav-item" role="presentation">
                     <button class="nav-link" id="comparison-tab" data-bs-toggle="tab" data-bs-target="#comparison" type="button">
                         <i class="bi bi-bar-chart-line"></i> Model Comparison
@@ -202,6 +207,9 @@
                 </div>
                 <div class="tab-pane fade h-100" id="roc" role="tabpanel">
                     <div id="rocPlot" class="plot-container"></div>
+                </div>
+                <div class="tab-pane fade h-100" id="importance" role="tabpanel">
+                    <div id="importancePlot" class="plot-container"></div>
                 </div>
             </div>
             <!-- Data Info Bar -->

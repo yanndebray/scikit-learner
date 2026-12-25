@@ -327,6 +327,20 @@ def load_sample(dataset_key: str) -> dict:
     return _ingest_df(df, f"{dataset_key}_dataset.csv", task_type)
 
 
+def _extract_feature_importances(model: Any, features: list[str]) -> list[dict[str, Any]] | None:
+    """Return descending feature importances mapped to original feature names, or None."""
+    if not hasattr(model, "feature_importances_"):
+        return None
+    raw = np.asarray(model.feature_importances_, dtype=float)
+    if raw.ndim != 1 or len(raw) != len(features) or len(raw) == 0:
+        return None
+    return sorted(
+        ({"feature": str(name), "importance": float(val)} for name, val in zip(features, raw)),
+        key=lambda item: item["importance"],
+        reverse=True,
+    )
+
+
 def train(
     model_type: str,
     features: list,
@@ -404,7 +418,9 @@ def train(
             except Exception:
                 pass
 
-        current_data["models"][model_id] = {
+        feature_importances = _extract_feature_importances(model, features)
+
+        model_record: dict[str, Any] = {
             "model": model, "scaler": scaler,
             "type": model_type, "task_type": "classification",
             "name": info["name"], "category": info["category"],
@@ -423,7 +439,11 @@ def train(
             "class_labels": classes.tolist(),
             "trained_at": datetime.now().isoformat(),
         }
-        return {
+        if feature_importances is not None:
+            model_record["feature_importances"] = feature_importances
+        current_data["models"][model_id] = model_record
+
+        result: dict[str, Any] = {
             "success": True,
             "model_id": model_id,
             "model_name": info["name"],
@@ -444,6 +464,9 @@ def train(
             "n_features": len(features),
             "n_classes": int(n_classes),
         }
+        if feature_importances is not None:
+            result["feature_importances"] = feature_importances
+        return result
 
     # regression
     cv_scores_r2 = cross_val_score(model, X_scaled, y, cv=cv_folds, scoring="r2")
@@ -451,6 +474,7 @@ def train(
     cv_predictions = cross_val_predict(model, X_scaled, y, cv=cv_folds)
     model.fit(X_scaled, y)
     predictions = model.predict(X_scaled)
+    feature_importances = _extract_feature_importances(model, features)
 
     r2 = r2_score(y, predictions)
     mse = mean_squared_error(y, predictions)
@@ -460,7 +484,7 @@ def train(
     cv_r2_std = float(cv_scores_r2.std())
     cv_rmse_mean = float(np.sqrt(cv_scores_mse.mean()))
 
-    current_data["models"][model_id] = {
+    reg_record: dict[str, Any] = {
         "model": model, "scaler": scaler,
         "type": model_type, "task_type": "regression",
         "name": info["name"], "category": info["category"],
@@ -476,7 +500,11 @@ def train(
         "residuals": (y - predictions).tolist(),
         "trained_at": datetime.now().isoformat(),
     }
-    return {
+    if feature_importances is not None:
+        reg_record["feature_importances"] = feature_importances
+    current_data["models"][model_id] = reg_record
+
+    reg_result: dict[str, Any] = {
         "success": True,
         "model_id": model_id,
         "model_name": info["name"],
@@ -494,18 +522,24 @@ def train(
         "n_samples": int(len(y)),
         "n_features": len(features),
     }
+    if feature_importances is not None:
+        reg_result["feature_importances"] = feature_importances
+    return reg_result
 
 
 def get_model(model_id: str) -> dict:
     if model_id not in current_data["models"]:
         raise ValueError("Model not found")
     m = current_data["models"][model_id]
-    return {
+    out: dict[str, Any] = {
         "model_id": model_id,
         "name": m["name"], "type": m["type"], "category": m["category"],
         "features": m["features"], "target": m["target"],
         "metrics": m["metrics"], "trained_at": m["trained_at"],
     }
+    if "feature_importances" in m:
+        out["feature_importances"] = m["feature_importances"]
+    return out
 
 
 def predictions(model_id: str) -> dict:
@@ -526,6 +560,8 @@ def predictions(model_id: str) -> dict:
         out["roc_curve"] = m["roc_curve"]
     if "class_labels" in m:
         out["class_labels"] = m["class_labels"]
+    if "feature_importances" in m:
+        out["feature_importances"] = m["feature_importances"]
     return out
 
 
