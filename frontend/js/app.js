@@ -41,6 +41,7 @@ let currentTaskFilter = null;
 document.addEventListener('DOMContentLoaded', () => {
     initializePlots();
     setupEventListeners();
+    loadState();
     if (window.pyodideReady && window.pyodideReady()) {
         loadAvailableModels();
     } else {
@@ -341,8 +342,8 @@ function toggleModelSelection(modelKey) {
 
 // Update train button states
 function updateTrainButtons() {
-    const hasData = state.data !== null;
-    const hasTarget = state.selectedTarget !== null;
+    const hasData = state.data !== null || state.identity?.startsWith('sample:');
+    const hasTarget = Boolean(state.selectedTarget);
     const hasFeatures = state.selectedFeatures.length > 0;
     const hasSelectedModels = state.selectedModelsToTrain.size > 0;
 
@@ -444,7 +445,12 @@ async function uploadFile() {
         }
         const buf = new Uint8Array(await file.arrayBuffer());
         const data = await pyCallBinary('upload_csv', buf, [file.name]);
-        handleDataLoaded(data);
+        let identity = null;
+        if (crypto.subtle) {
+            const digest = await crypto.subtle.digest('SHA-256', buf);
+            identity = 'csv:' + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+        }
+        handleDataLoaded(data, identity);
 
         const modal = bootstrap.Modal.getInstance(document.getElementById('newDataModal'));
         if (modal) modal.hide();
@@ -460,7 +466,7 @@ async function loadSampleDataset(datasetKey) {
     showLoading();
     try {
         const data = await pyCall('load_sample', [datasetKey]);
-        handleDataLoaded(data);
+        handleDataLoaded(data, 'sample:' + datasetKey);
 
         const modal = bootstrap.Modal.getInstance(document.getElementById('newDataModal'));
         if (modal) modal.hide();
@@ -472,7 +478,13 @@ async function loadSampleDataset(datasetKey) {
 }
 
 // Handle data loaded
-function handleDataLoaded(data) {
+function handleDataLoaded(data, identity) {
+    state.identity = identity;
+    state.filename = data.filename;
+    state.rows = data.stats.rows;
+    state.selectedTarget = null;
+    state.selectedFeatures = [];
+    state.dataPreview = null;
     state.data = data;
     state.columns = data.columns;
     state.numericColumns = data.numeric_columns;
@@ -503,8 +515,8 @@ function handleDataLoaded(data) {
         ? 'badge bg-warning me-2'
         : 'badge bg-primary me-2';
 
-    // Clear previous models
-    renderTrainedModels();
+    document.getElementById('infoTarget').textContent = 'Target: ' + (state.selectedTarget || '-');
+    resetResults();
 
     // Reload available models for current task type
     loadAvailableModels(state.taskType);
@@ -522,9 +534,11 @@ function handleDataLoaded(data) {
 // Fetch data preview for basic visualization (Pyodide)
 async function fetchDataPreview() {
     try {
+        const dataset = state.data;
         const preview = await pyCall('data_preview', []);
+        if (dataset !== state.data) return;
         state.dataPreview = preview;
-        showDataPlots();
+        if (!state.selectedModelId) showDataPlots();
     } catch (error) {
         console.error('Error fetching data preview:', error);
     }
@@ -685,16 +699,19 @@ function deselectAllFeatures() {
 
 // Confirm feature selection
 function confirmFeatureSelection() {
-    state.selectedFeatures = [];
+    const features = [];
     document.querySelectorAll('.feature-checkbox:checked').forEach(cb => {
-        state.selectedFeatures.push(cb.value);
+        features.push(cb.value);
     });
 
-    if (state.selectedFeatures.length === 0) {
+    if (features.length === 0) {
         alert('Please select at least one feature');
         return;
     }
 
+    const previous = cacheKey();
+    state.selectedFeatures = features;
+    if (previous !== cacheKey()) resetResults();
     bootstrap.Modal.getInstance(document.getElementById('featureModal')).hide();
     document.getElementById('infoFeatures').textContent = `Features: ${state.selectedFeatures.length}/${state.numericColumns.length}`;
     updateTrainButtons();
@@ -702,11 +719,13 @@ function confirmFeatureSelection() {
 
 // On target change
 function onTargetChange() {
+    const previous = cacheKey();
     state.selectedTarget = document.getElementById('targetSelect').value;
     document.getElementById('infoTarget').textContent = `Target: ${state.selectedTarget || '-'}`;
 
     // Update feature selection to exclude target
     state.selectedFeatures = state.selectedFeatures.filter(f => f !== state.selectedTarget);
+    if (previous !== cacheKey()) resetResults();
     updateTrainButtons();
 }
 
@@ -717,6 +736,18 @@ async function trainSelectedModels() {
         return;
     }
 
+    if (!state.data) {
+        if (!state.identity?.startsWith('sample:')) {
+            alert('Select the CSV again to train models.');
+            return;
+        }
+        try {
+            state.data = await pyCall('load_sample', [state.identity.slice(7)]);
+        } catch (error) {
+            alert(error.message);
+            return;
+        }
+    }
     const modelsToTrain = Array.from(state.selectedModelsToTrain);
     await trainModels(modelsToTrain);
 }
@@ -739,7 +770,9 @@ async function trainModels(modelKeys) {
                 state.taskType || 'regression',
             ]);
             // Use modelKey as the key to prevent duplicates when retraining
-            state.trainedModels[modelKey] = { ...result, type: modelKey };
+            const data = await pyCall('predictions', [result.model_id]);
+            state.trainedModels[modelKey] = { ...result, type: modelKey, cvFolds, ...chartInputs(data) };
+            state.cacheCleared = false;
         } catch (error) {
             console.error(`Error training ${modelKey}:`, error);
         }
@@ -835,7 +868,7 @@ function renderTrainedModels() {
         container.appendChild(modelEl);
     });
 
-    document.getElementById('exportBtn').disabled = Object.keys(state.trainedModels).length === 0;
+    document.getElementById('exportBtn').disabled = !Object.values(state.trainedModels).some(model => model.model_id);
 }
 
 // Sort models
@@ -860,12 +893,11 @@ function sortModels(by) {
 }
 
 // Select a model
-async function selectModel(modelId) {
+function selectModel(modelId, persist = true) {
     state.selectedModelId = modelId;
 
     // Update UI
-    document.querySelectorAll('.model-item').forEach(el => el.classList.remove('selected'));
-    document.querySelector(`.model-item[onclick="selectModel('${modelId}')"]`)?.classList.add('selected');
+    renderTrainedModels();
 
     // Update metrics panel
     const model = state.trainedModels[modelId];
@@ -886,29 +918,22 @@ async function selectModel(modelId) {
         document.getElementById('metricCVR2').textContent = (model.metrics.cv_r2_mean * 100).toFixed(2) + '%';
     }
 
-    // Fetch predictions and update plots
-    await fetchPredictionsAndUpdatePlots(modelId);
+    updatePlots();
+    if (persist) saveState();
 }
 
-// Fetch predictions and update plots (Pyodide)
-async function fetchPredictionsAndUpdatePlots(modelKey) {
-    try {
-        const model = state.trainedModels[modelKey];
-        if (!model) return;
-
-        const data = await pyCall('predictions', [model.model_id]);
-        state.trainedModels[modelKey].predictions = data.predictions;
-        state.trainedModels[modelKey].actual = data.actual;
-
-        if (data.residuals) state.trainedModels[modelKey].residuals = data.residuals;
-        if (data.confusion_matrix) state.trainedModels[modelKey].confusion_matrix = data.confusion_matrix;
-        if (data.roc_curve) state.trainedModels[modelKey].roc_curve = data.roc_curve;
-        if (data.class_labels) state.trainedModels[modelKey].class_labels = data.class_labels;
-
-        updatePlots();
-    } catch (error) {
-        console.error('Error fetching predictions:', error);
+function chartInputs(data) {
+    function sample(values) {
+        if (values.length <= 2000) return values;
+        return Array.from({ length: 2000 }, (_, i) => values[Math.floor(i * (values.length - 1) / 1999)]);
     }
+    const chart = { actual: sample(data.actual), predictions: sample(data.predictions) };
+    if (data.residuals) chart.residuals = sample(data.residuals);
+    if (data.roc_curve) {
+        const sampleCurves = curves => Array.isArray(curves[0]) ? curves.map(sample) : sample(curves);
+        chart.roc_curve = { ...data.roc_curve, fpr: sampleCurves(data.roc_curve.fpr), tpr: sampleCurves(data.roc_curve.tpr) };
+    }
+    return chart;
 }
 
 // Initialize empty plots
@@ -1160,7 +1185,10 @@ function updateConfusionMatrixPlot(model) {
 }
 
 function updateROCPlot(model) {
-    if (!model.roc_curve) return;
+    if (!model.roc_curve) {
+        Plotly.react('rocPlot', [], { title: 'ROC curve unavailable' });
+        return;
+    }
 
     const traces = [];
 
@@ -1221,8 +1249,15 @@ function updatePredictedVsActualPlotClassification(model) {
         predictedCounts[l] = 0;
     });
 
-    actual.forEach(v => actualCounts[v] = (actualCounts[v] || 0) + 1);
-    predicted.forEach(v => predictedCounts[v] = (predictedCounts[v] || 0) + 1);
+    if (model.confusion_matrix) {
+        model.confusion_matrix.forEach((row, i) => row.forEach((count, j) => {
+            actualCounts[labels[i]] += count;
+            predictedCounts[labels[j]] += count;
+        }));
+    } else {
+        actual.forEach(v => actualCounts[v] = (actualCounts[v] || 0) + 1);
+        predicted.forEach(v => predictedCounts[v] = (predictedCounts[v] || 0) + 1);
+    }
 
     const traceActual = {
         x: labels,
@@ -1273,7 +1308,7 @@ function renderExportModelList() {
     const metricKey = isClassification ? 'cv_accuracy_mean' : 'cv_r2_mean';
     const metricLabel = isClassification ? 'Accuracy' : 'R²';
 
-    container.innerHTML = Object.entries(state.trainedModels).map(([key, model]) => {
+    container.innerHTML = Object.entries(state.trainedModels).filter(([, model]) => model.model_id).map(([key, model]) => {
         const score = ((model.metrics[metricKey] || 0) * 100).toFixed(1);
         return `
             <div class="export-model-item">
@@ -1361,5 +1396,138 @@ function hideLoading() {
     const overlay = document.querySelector('.loading-overlay');
     if (overlay) {
         overlay.style.display = 'none';
+    }
+}
+
+const CACHE_PREFIX = 'scikit-learner:v1:';
+const ACTIVE_KEY = CACHE_PREFIX + 'active';
+const CACHE_LIMIT = 5_000_000;
+
+function cacheKey() {
+    return CACHE_PREFIX + JSON.stringify([state.identity, state.taskType, state.selectedTarget, state.selectedFeatures]);
+}
+
+function cacheKeys() {
+    return Object.keys(localStorage).filter(key => key.startsWith(CACHE_PREFIX));
+}
+
+function clearCachedModels() {
+    state.cacheCleared = true;
+    try {
+        cacheKeys().forEach(key => localStorage.removeItem(key));
+    } catch (error) {
+        console.warn('Cannot clear cache', error);
+    }
+}
+
+function saveState() {
+    if (!state.identity || state.cacheCleared) return;
+    const key = cacheKey();
+    try {
+        const models = Object.fromEntries(Object.entries(state.trainedModels).map(([id, { model_id, ...result }]) => [id, result]));
+        const previous = localStorage.getItem(key);
+        const snapshot = {
+            created: previous ? JSON.parse(previous).created : Date.now(),
+            filename: state.filename, rows: state.rows, columns: state.numericColumns,
+            selected: state.selectedModelId, models
+        };
+        const value = JSON.stringify(snapshot);
+        let size = 2 * (key.length + value.length + ACTIVE_KEY.length + key.length);
+        if (size >= CACHE_LIMIT) return;
+        const others = cacheKeys().filter(k => k !== key && k !== ACTIVE_KEY).map(k => {
+            const raw = localStorage.getItem(k);
+            let created = 0;
+            try { created = JSON.parse(raw).created || 0; } catch {}
+            const bytes = 2 * (k.length + raw.length);
+            size += bytes;
+            return { key: k, created, bytes };
+        }).sort((a, b) => a.created - b.created);
+        while (true) {
+            if (size < CACHE_LIMIT) {
+                try {
+                    localStorage.setItem(key, value);
+                    localStorage.setItem(ACTIVE_KEY, key);
+                    return;
+                } catch (error) {
+                    if (!['QuotaExceededError', 'NS_ERROR_DOM_QUOTA_REACHED'].includes(error.name)) throw error;
+                }
+            }
+            const oldest = others.shift();
+            if (!oldest) return;
+            localStorage.removeItem(oldest.key);
+            size -= oldest.bytes;
+        }
+    } catch (error) {
+        console.warn('Cannot save model results', error);
+    }
+}
+
+function resetResults() {
+    state.trainedModels = {};
+    state.selectedModelId = null;
+    state.cacheCleared = false;
+    renderTrainedModels();
+    document.getElementById('modelMetrics').style.display = 'none';
+    document.getElementById('exportBtn').disabled = true;
+    initializePlots();
+    updateTrainButtons();
+    loadState(cacheKey());
+}
+
+function loadState(selection) {
+    let key;
+    const before = { ...state };
+    try {
+        key = selection || localStorage.getItem(ACTIVE_KEY);
+        if (selection) localStorage.removeItem(ACTIVE_KEY);
+        if (!key || !key.startsWith(CACHE_PREFIX + '[')) return;
+        const saved = JSON.parse(localStorage.getItem(key));
+        if (!saved) return;
+        const [identity, task, target, features] = JSON.parse(key.slice(CACHE_PREFIX.length));
+        const metrics = task === 'classification'
+            ? ['accuracy', 'f1', 'precision', 'recall', 'cv_accuracy_mean']
+            : ['rmse', 'mae', 'r2', 'cv_r2_mean'];
+        if (!Array.isArray(features) || !Array.isArray(saved.columns) || !Object.hasOwn(saved.models, saved.selected)
+            || Object.values(saved.models).some(m => typeof m.category !== 'string' || m.model_id
+                || !Array.isArray(m.actual) || !Array.isArray(m.predictions)
+                || m.actual.length !== m.predictions.length
+                || (task === 'regression' && !Array.isArray(m.residuals))
+                || (task === 'classification' && !m.confusion_matrix?.every(row => Array.isArray(row)))
+                || metrics.some(name => !Number.isFinite(m.metrics[name])))) throw Error('Invalid model snapshot');
+        if (!selection) {
+            Object.assign(state, { identity, taskType: task, numericColumns: saved.columns,
+                filename: saved.filename, rows: saved.rows, selectedFeatures: features });
+            populateSelectors();
+            state.selectedTarget = target;
+            document.getElementById('targetSelect').value = target;
+            document.getElementById('cvFolds').value = saved.models[saved.selected].cvFolds;
+            document.getElementById('infoDataset').textContent = 'Data set: ' + saved.filename;
+            document.getElementById('infoObs').textContent = 'Observations: ' + saved.rows;
+            document.getElementById('infoTarget').textContent = 'Target: ' + target;
+            document.getElementById('infoFeatures').textContent = 'Features: ' + features.length;
+            document.getElementById('infoTaskType').textContent = task;
+            document.getElementById('dataStatus').textContent = identity.startsWith('csv:')
+                ? 'Select the CSV again to train' : saved.filename;
+            hideWelcomeView();
+            document.getElementById('pyodide-overlay').style.display = 'none';
+        }
+        state.trainedModels = saved.models;
+        selectModel(saved.selected, false);
+        if (!selection) bootstrap.Toast.getOrCreateInstance(document.getElementById('restoreToast')).show();
+        if (selection) {
+            try { localStorage.setItem(ACTIVE_KEY, key); }
+            catch (error) { console.warn('Cannot remember active results', error); }
+        }
+    } catch (error) {
+        Object.assign(state, before);
+        renderTrainedModels();
+        document.getElementById('modelMetrics').style.display = 'none';
+        document.getElementById('exportBtn').disabled = true;
+        initializePlots();
+        console.warn('Cannot restore model results', error);
+        try {
+            if (key?.startsWith(CACHE_PREFIX)) localStorage.removeItem(key);
+            localStorage.removeItem(ACTIVE_KEY);
+        } catch {}
     }
 }
